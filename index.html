@@ -139,7 +139,8 @@ function reticle(){
     const px=cx+a*s,py=cy+b*s;ctx.moveTo(px-a*k,py);ctx.lineTo(px,py);ctx.lineTo(px,py-b*k);});
   ctx.moveTo(cx+s+8,cy+s);ctx.lineTo(cx+s*4,cy+s);ctx.lineTo(cx+s*5.2,cy-s*.2);ctx.stroke();
 }
-const scanP=now=>Math.min(Math.max((now-scanT0)/3200,0),1);
+const SCAN_MS=6400;   // scan duration (speed 1/2 of the original 3200ms)
+const scanP=now=>Math.min(Math.max((now-scanT0)/SCAN_MS,0),1);
 const NZ=Uint8Array.from({length:65536},()=>Math.random()*256);
 
 // ---- relief ("emboss") effect: directional derivative of the video, coloured green / cyan on a blue base ----
@@ -441,15 +442,18 @@ function loop(){
 }
 
 // ---------- scan sequence ----------
+const scanSE=new Audio('se/scan.mp3');scanSE.preload='auto';
+function playScanSE(){try{scanSE.currentTime=0;const pr=scanSE.play();if(pr&&pr.catch)pr.catch(()=>{})}catch(e){}}   // scan sound effect (starts when a scan starts)
 async function runScan(){
   if(!bbox){log('Scan failed. No target in frame.',true);return}
   state=2;scanT0=performance.now();scanEndT=0;cardCur=null;      // the MISSION TARGET marker disappears while scanning
+  playScanSE();
   log('Scanning ID card...');
-  await sleep(1400);
+  await sleep(SCAN_MS*.4375);
   if(Math.random()<.5)log('Illegal activity detected.',true);
-  await sleep(600);log('Mission target detected.');
-  await sleep(560);log('FED ID card detected.',true);   // 80% of the 3200ms scan: marker comes back as FED ID CARD (red)
-  await sleep(640);scanEndT=performance.now();           // scan reaches 100%
+  await sleep(SCAN_MS*.1875);log('Mission target detected.');
+  await sleep(SCAN_MS*.175);log('FED ID card detected.',true);   // 80% of the scan: marker comes back as FED ID CARD (red)
+  await sleep(SCAN_MS*.2);scanEndT=performance.now();           // scan reaches 100%
   await sleep(500);log('Scan successful.');await sleep(500);
   log('Authenticating...');await sleep(900);
   log('Authentication complete.');await sleep(500);
@@ -460,8 +464,9 @@ async function runScan(){
 }
 async function runBookScan(){
   state=2;scanT0=performance.now();scanEndT=0;
+  playScanSE();
   log('Scanning book...');
-  await sleep(3200);scanEndT=performance.now();
+  await sleep(SCAN_MS);scanEndT=performance.now();
   if(!hasTarget()){log('Scan failed. No book in frame.',true);state=1;return}
   log('Book scan successful.');await sleep(500);
   log('Reading barcode...');await sleep(900);
