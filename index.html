@@ -42,16 +42,16 @@ const video=$('v'),cv=$('cv'),ctx=cv.getContext('2d');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const mk=()=>document.createElement('canvas');
 const sc=mk(),fc=mk(),oc=mk(),scc=mk(),ec=mk(),rc=mk(),hc=mk(),hctx=hc.getContext('2d');  // silhouette(mask res), fill, outline, scan layer (screen res)
-let goggle=false,gDepth=.004,gSep=0,uiS=1,txS=1,failOn=false,blkT=0,blocks=[],EW=0,EH=0,HW=0,HH=0,W=0,H=0,state=0,mode='none',books=[],cocoModel=null,loading=false; // state: 0 boot, 1 ready, 2 scanning
+let goggle=false,gDepth=.004,gSep=0,uiS=1,txS=1,failOn=false,blkT=0,blocks=[],lagOn=false,lagX=0,lagY=0,lastLag=0,pg=null,ftime=-1,EW=0,EH=0,HW=0,HH=0,W=0,H=0,state=0,mode='none',books=[],cocoModel=null,loading=false; // state: 0 boot, 1 ready, 2 scanning
 let bbox=null,rect=null,scanT0=0,busy=false,seg=null,ready=false;
-let scanEndT=0,cardT0=0,labelT0=0,cardCur=null,lastRel=0,rf=0,lastPerson=0,cuVis=false,cuT0=0,scanned=false;
-const LENS_K=0.10,CA=0.025,GOG_K=0.10,GOG_CA=0.025,HUD_K_MUL=1.5,UI_CA_MUL=0,GOG_FIT=.92;   // GOG_FIT: how close the HUD corners go to the eye-view corners (1 = as close as possible)   // GOG_*: values used in goggle mode (lenses add their own distortion)   // pincushion strength / chromatic aberration (both grow toward the screen edge)
+let scanEndT=0,mkPh='',mkT0=0,cardT0=0,labelT0=0,cardCur=null,lastRel=0,rf=0,lastPerson=0,cuVis=false,cuT0=0,scanned=false;
+const LENS_K=0.10,CA=0.025,GOG_K=0.10,GOG_CA=0.025,HUD_K_MUL=1.5,UI_CA_MUL=0,LAG_TAU=.22,LAG_GAIN=.5,LAG_MAX=.06,LAG_Y_SIGN=1,GOG_FIT=.92;   // GOG_FIT: how close the HUD corners go to the eye-view corners (1 = as close as possible)   // GOG_*: values used in goggle mode (lenses add their own distortion)   // pincushion strength / chromatic aberration (both grow toward the screen edge)
 const CYAN='0,212,255';
 
 const logs=[];
 function log(t,red){logs.push({t:'[System] '+t,red,b:performance.now()});if(logs.length>13)logs.shift()}
 try{document.fonts.load("500 20px Orbitron");document.fonts.load("400 20px 'Exo 2'")}catch(e){}
-try{const o=JSON.parse(localStorage.getItem('ss')||'{}');if(o.gDepth!=null)gDepth=o.gDepth;if(o.gSep!=null)gSep=o.gSep;if(o.uiS!=null)uiS=o.uiS;if(o.txS!=null)txS=o.txS}catch(e){}
+try{const o=JSON.parse(localStorage.getItem('ss')||'{}');if(o.gDepth!=null)gDepth=o.gDepth;if(o.gSep!=null)gSep=o.gSep;if(o.uiS!=null)uiS=o.uiS;if(o.txS!=null)txS=o.txS;}catch(e){}
 function drawHud(now){      // header + log, laid out so that nothing overlaps whatever the UI / text size is
   const W=HW,H=HH,c=hctx,g=goggle,k=g?1.6:1;
   let fs=Math.max(12*uiS,W*.015*k)*txS,lf=Math.max(11*uiS,W*.011*k)*txS;
@@ -195,43 +195,86 @@ function centerUI(now){
 }
 
 // ---- white square brackets + leader line + label (la: label opacity 0..1) ----
-function drawMarker(cx,cy,S,lab,a,la){
+function drawMarker(cx,cy,S,lab,a,la,col){
+  col=col||'#fff';                                  // colour of the brackets and the label (also used for the leader line)
   const x0=cx-S/2,y0=cy-S/2,x1=cx+S/2,y1=cy+S/2,ar=S*.11,u=Math.max(S,160)/255*uiS;
-  ctx.save();ctx.globalAlpha=a;ctx.strokeStyle='#fff';ctx.lineWidth=Math.max(2,2.5*u);ctx.shadowColor='#fff';ctx.shadowBlur=8;
+  ctx.save();ctx.globalAlpha=a;ctx.strokeStyle=col;ctx.lineWidth=Math.max(2,2.5*u);ctx.shadowColor=col;ctx.shadowBlur=8;
   ctx.beginPath();
   [[x0,y0,1,1],[x1,y0,-1,1],[x1,y1,-1,-1],[x0,y1,1,-1]].forEach(([x,y,p,q])=>{ctx.moveTo(x+p*ar,y);ctx.lineTo(x,y);ctx.lineTo(x,y+q*ar)});
   ctx.stroke();
   if(la>0){
     ctx.globalAlpha=a*la;
     const px=x1+203*u,ex=px+98*u,ey=cy-98*u,fs=Math.max(12,Math.min(40,28*u))*txS;
+    ctx.strokeStyle=col;ctx.shadowColor=col;
     ctx.beginPath();ctx.moveTo(x1,cy);ctx.lineTo(px,cy);ctx.lineTo(ex,ey);ctx.stroke();
-    ctx.font=`500 ${fs}px Orbitron,sans-serif`;ctx.fillStyle='#fff';
+    ctx.font=`500 ${fs}px Orbitron,sans-serif`;ctx.fillStyle=col;ctx.shadowColor=col;
     const tw=ctx.measureText(lab).width;
     ctx.fillText(lab,Math.max(8,Math.min(W-tw-8,ex-tw/2)),Math.max(fs+4,ey-24*u));
   }
   ctx.restore();
 }
 
-// ---- person scan: relief effect revealed top->bottom; ID card marker stays until the person leaves the camera ----
+// ---- person scan: relief detected inside a rectangle climbing bottom->top; ID card marker stays until the person leaves the camera ----
 function drawPersonScan(now){
   const bw=bbox.x1-bbox.x0,bh=bbox.y1-bbox.y0;
   if(state===2){
-    const p=scanP(now),ly=bbox.y0+bh*p,fade=scanEndT?Math.max(0,1-(now-scanEndT)/600):1;
-    if(fade>0){
+    // scan window: an invisible band climbs from the bottom of the person to the top; the relief (outline / bumps) shows only inside it, with feathered (blurred) edges
+    const p=scanP(now),bandH=bh*.68,ty=bbox.y1-(bh+bandH)*p,by=ty+bandH;
+    const fade=scanEndT?Math.max(0,1-(now-scanEndT)/600):1;
+    if(fade>0&&by>bbox.y0&&ty<bbox.y1){
       updateRelief(now);
-      ctx.save();ctx.globalAlpha=fade;ctx.beginPath();ctx.rect(0,0,W,ly);ctx.clip();ctx.drawImage(ec,0,0);ctx.restore();
-      if(p<1){ctx.save();ctx.strokeStyle='#bff';ctx.shadowColor=`rgb(${CYAN})`;ctx.shadowBlur=16;ctx.lineWidth=2;
-        ctx.beginPath();ctx.moveTo(bbox.x0-30,ly);ctx.lineTo(bbox.x1+30,ly);ctx.stroke();ctx.restore()}
+      const m=drawPersonScan.m||(drawPersonScan.m=mk());
+      if(m.width!==W||m.height!==H){m.width=W;m.height=H}
+      const mc2=m.getContext('2d');
+      mc2.globalCompositeOperation='source-over';mc2.clearRect(0,0,W,H);mc2.drawImage(ec,0,0);
+      const g=mc2.createLinearGradient(0,ty,0,by);                 // soft top / bottom edges of the window
+      for(let k=0;k<=16;k++){const t=k/16;g.addColorStop(t,`rgba(0,0,0,${Math.sin(Math.PI*t).toFixed(3)})`)}   // smooth bell-shaped falloff, no flat/sharp edge
+      mc2.globalCompositeOperation='destination-in';mc2.fillStyle=g;mc2.fillRect(0,ty,W,by-ty);mc2.globalCompositeOperation='source-over';
+      ctx.save();ctx.globalAlpha=fade;ctx.drawImage(m,0,0);ctx.restore();
     }
   }
-  if(!cardT0)return;
+  const ph=(scanEndT||(state===2&&scanP(now)>=.8))?'fed':(state===2?'':'target');   // '' = hidden while scanning; FED ID CARD appears at 80% progress and stays until the person leaves the camera (scanEndT is cleared then)
+  if(ph!==mkPh){mkPh=ph;mkT0=now}
+  if(!ph)return;
   const ch=Math.min(H*.14,Math.max(H*.05,bh*.09)),cw=ch/1.6,n={cx:bbox.x0+bw*.58,cy:bbox.y0+bh*.36,S:ch*1.5};
   if(!cardCur)cardCur=n;else for(const k in n)cardCur[k]+=(n[k]-cardCur[k])*.3;
-  const t=Math.min(1,(now-cardT0)/400),S=cardCur.S*(1+(1-t)*.8);
+  const t=Math.min(1,(now-mkT0)/400),S=cardCur.S*(1+(1-t)*.8),col=ph==='fed'?'#ff2a2a':'#fff';
   ctx.save();ctx.globalAlpha=t;ctx.translate(cardCur.cx,cardCur.cy);ctx.rotate(.05);
-  ctx.strokeStyle='#fff';ctx.lineWidth=2.5;ctx.shadowColor='#fff';ctx.shadowBlur=8;ctx.strokeRect(-cw/2,-ch/2,cw,ch);ctx.restore();
-  drawMarker(cardCur.cx,cardCur.cy,S,'MISSION TARGET',t,labelT0?Math.min(1,(now-labelT0)/300):0);
+  if(ph==='fed'){ctx.strokeStyle=col;ctx.lineWidth=2.5;ctx.shadowColor=col;ctx.shadowBlur=8;ctx.strokeRect(-cw/2,-ch/2,cw,ch)}   // inner rectangle only on the FED ID CARD stage
+  ctx.restore();
+  drawMarker(cardCur.cx,cardCur.cy,S,ph==='fed'?'FED ID CARD':'MISSION TARGET',t,Math.min(1,(now-mkT0)/300),col);
 }
+// ---- floating HUD: it lags behind camera motion (measured from the video itself) and then springs back ----
+const mc=mk(),mcx=mc.getContext('2d',{willReadFrequently:true});
+function camMotion(){                          // global image shift between two video frames (block matching on a 64px image)
+  if(video.readyState<2||!video.videoWidth||video.currentTime===ftime)return;
+  ftime=video.currentTime;
+  const MW=64,MH=Math.max(16,Math.round(MW*H/W)),r=coverRect(),k=MW/W;
+  if(mc.width!==MW||mc.height!==MH){mc.width=MW;mc.height=MH;pg=null}
+  mcx.drawImage(video,r.x*k,r.y*k,r.w*k,r.h*k);
+  const d=mcx.getImageData(0,0,MW,MH).data,g=new Float32Array(MW*MH);
+  for(let i=0;i<MW*MH;i++)g[i]=d[i*4]*.3+d[i*4+1]*.59+d[i*4+2]*.11;
+  const prev=pg;pg=g;if(!prev)return;
+  const R=5,sad=[];let best=1e18,bx=0,by=0,sum=0,n=0;
+  for(let sy=-R;sy<=R;sy++){sad[sy+R]=[];for(let sx=-R;sx<=R;sx++){
+    let t=0;for(let y=R;y<MH-R;y++)for(let x=R;x<MW-R;x++)t+=Math.abs(g[y*MW+x]-prev[(y-sy)*MW+(x-sx)]);
+    sad[sy+R][sx+R]=t;sum+=t;n++;if(t<best){best=t;bx=sx;by=sy}}}
+  if(best>.85*sum/n)return;                    // not enough texture to trust the match
+  const sub=(a,b,c)=>{const dn=a-2*b+c;return dn>1e-6?.5*(a-c)/dn:0};
+  let fx=bx,fy=by;
+  if(bx>-R&&bx<R)fx+=sub(sad[by+R][bx-1+R],best,sad[by+R][bx+1+R]);
+  if(by>-R&&by<R)fy+=sub(sad[by-1+R][bx+R],best,sad[by+1+R][bx+R]);
+  if(Math.hypot(fx,fy)<.25)return;            // ignore jitter
+  lagX+=fx/k*LAG_GAIN;lagY+=fy/k*LAG_GAIN;     // the scene moved by (fx,fy): the HUD stays with the scene for a moment
+}
+function updateLag(now){
+  const dt=Math.min(.1,Math.max(.001,(now-lastLag)/1000));lastLag=now;
+  if(!lagOn){lagX=lagY=0;return}
+  const f=Math.exp(-dt/LAG_TAU);lagX*=f;lagY*=f;   // spring back to the centre
+  camMotion();
+  const m=LAG_MAX*Math.min(W,H),h=Math.hypot(lagX,lagY);if(h>m){lagX*=m/h;lagY*=m/h}
+}
+
 // ---- failure mode (X): red UI, glitch, block noise, centre warning ----
 function setFail(on){failOn=on;log(on?'Warning. You were seen scanning.':'Alert cleared.',on)}
 function drawBlocks(now){
@@ -266,13 +309,14 @@ function render(now){
   ctx.clearRect(0,0,W,H);hctx.clearRect(0,0,W,H);
   if(mode==='book'&&state>=1)drawBooks(now);
   if(mode==='person'){
-    if(cardT0&&state!==2&&now-lastPerson>600){cardT0=labelT0=0;cardCur=null;scanEndT=0}   // person left the camera
+    if(state!==2&&now-lastPerson>600){scanEndT=0;mkPh='';cardCur=null}   // person left the camera -> back to the MISSION TARGET stage
     if(state>=1&&bbox){
       ctx.save();ctx.shadowColor=`rgb(${CYAN})`;ctx.shadowBlur=12;ctx.drawImage(oc,0,0);ctx.restore();
-      if(state===2||cardT0)drawPersonScan(now);
+      drawPersonScan(now);
     }
   }
   centerUI(now);drawHud(now);if(failOn){drawBlocks(now);drawWarning(now)}
+  updateLag(now);
   if(!gl)ctx.drawImage(hc,(W-HW)>>1,(H-HH)>>1);
   glDraw();
   requestAnimationFrame(render);
@@ -282,7 +326,7 @@ function startLoops(){if(started)return;started=true;requestAnimationFrame(rende
 
 // ---- WebGL pass: pincushion + chromatic aberration; goggle mode renders side-by-side stereo with per-layer disparity ----
 const VS='attribute vec2 p;varying vec2 v;void main(){v=p*.5+.5;gl_Position=vec4(p,0.,1.);}';
-const FS=`precision highp float;varying vec2 v;uniform sampler2D tv,to,th;uniform vec2 sc,vd,hs;uniform float K,C,Kh,Cu,eye,dw,dh,sp,vg,fail,ft;
+const FS=`precision highp float;varying vec2 v;uniform sampler2D tv,to,th;uniform vec2 sc,vd,hs,lg;uniform float K,C,Kh,Cu,eye,dw,dh,sp,vg,fail,ft;
 float tq,burst;
 float f1(float x){return fract(sin(x*127.1)*43758.5453);}
 float f2(vec2 x){return fract(sin(dot(x,vec2(127.1,311.7)))*43758.5453);}
@@ -302,7 +346,7 @@ void main(){
   vec2 q=d*.5+.5,qr=d*(1.+C*r2)*.5+.5,qb=d*(1.-C*r2)*.5+.5;
   vec2 qru=d*(1.+Cu*r2)*.5+.5,qbu=d*(1.-Cu*r2)*.5+.5;
   vec2 o1=vec2(eye*sp,0.),o2=vec2(eye*(sp+dw),0.),o3=vec2(eye*(sp+dh),0.);
-  vec2 pl=p+2.*o3;float rl=dot(pl,pl);          // HUD-local coordinates: origin = HUD centre (already shifted by its disparity)
+  vec2 pl=p+2.*o3-2.*lg;float rl=dot(pl,pl);          // HUD-local coordinates: origin = HUD centre (already shifted by its disparity)
   vec2 dH=pl*(1.-Kh*rl),qH=dH*.5+.5,qHr=dH*(1.+Cu*rl)*.5+.5,qHb=dH*(1.-Cu*rl)*.5+.5;
   float rs=burst*.012;
   vec3 col=vec3(texture2D(tv,vuv(gli(qr+o1,.04)+vec2(rs,0.))).r,texture2D(tv,vuv(gli(q+o1,.04))).g,texture2D(tv,vuv(gli(qb+o1,.04)-vec2(rs,0.))).b);
@@ -338,7 +382,7 @@ function initGL(){
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
       gl.uniform1i(gl.getUniformLocation(pr,n),i);
     });
-    ['sc','vd','hs','K','C','eye','dw','dh','sp','vg','fail','ft','Kh','Cu'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
+    ['sc','vd','hs','K','C','eye','dw','dh','sp','vg','fail','ft','Kh','Cu','lg'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
   }catch(e){gl=null;$('gl').style.display='none';video.style.opacity=1;cv.style.display='block'}
 }
@@ -353,7 +397,7 @@ function glDraw(){
   gl.uniform1f(U.K,goggle?GOG_K:LENS_K);gl.uniform1f(U.C,goggle?GOG_CA:CA);
   gl.uniform1f(U.Kh,(goggle?GOG_K:LENS_K)*HUD_K_MUL);gl.uniform1f(U.Cu,(goggle?GOG_CA:CA)*UI_CA_MUL);
   gl.uniform1f(U.dw,gDepth*.5);gl.uniform1f(U.dh,gDepth);gl.uniform1f(U.sp,gSep);gl.uniform1f(U.vg,goggle?1:0);
-  gl.uniform2f(U.hs,W/HW,H/HH);gl.uniform1f(U.fail,failOn?1:0);gl.uniform1f(U.ft,(performance.now()/1000)%100);
+  gl.uniform2f(U.hs,W/HW,H/HH);gl.uniform2f(U.lg,lagX/W,LAG_Y_SIGN*lagY/H);gl.uniform1f(U.fail,failOn?1:0);gl.uniform1f(U.ft,(performance.now()/1000)%100);
   (goggle?[-1,1]:[0]).forEach((e,i)=>{gl.viewport(i*EW,0,W,H);gl.uniform1f(U.eye,e);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)});
 }
 initGL();
@@ -399,15 +443,14 @@ function loop(){
 // ---------- scan sequence ----------
 async function runScan(){
   if(!bbox){log('Scan failed. No target in frame.',true);return}
-  state=2;scanT0=performance.now();scanEndT=0;cardT0=0;labelT0=0;cardCur=null;
+  state=2;scanT0=performance.now();scanEndT=0;cardCur=null;      // the MISSION TARGET marker disappears while scanning
   log('Scanning ID card...');
   await sleep(1400);
-  cardT0=performance.now();scanned=true;
   if(Math.random()<.5)log('Illegal activity detected.',true);
-  await sleep(600);
-  labelT0=performance.now();log('Mission target detected.');
-  await sleep(1200);scanEndT=performance.now();
-  log('Scan successful.');await sleep(500);
+  await sleep(600);log('Mission target detected.');
+  await sleep(560);log('FED ID card detected.',true);   // 80% of the 3200ms scan: marker comes back as FED ID CARD (red)
+  await sleep(640);scanEndT=performance.now();           // scan reaches 100%
+  await sleep(500);log('Scan successful.');await sleep(500);
   log('Authenticating...');await sleep(900);
   log('Authentication complete.');await sleep(500);
   log('ID scan complete.');await sleep(600);
@@ -469,7 +512,7 @@ function setGoggle(on){
   if(on){log('Goggle mode. Swipe up/down: UI depth, left/right: separation.');try{navigator.wakeLock&&navigator.wakeLock.request('screen')}catch(e){}}
   else log('Goggle mode off.');
 }
-const saveS=()=>{try{localStorage.setItem('ss',JSON.stringify({gDepth,gSep,uiS,txS}))}catch(e){}};
+const saveS=()=>{try{localStorage.setItem('ss',JSON.stringify({gDepth,gSep,uiS,txS,lagOn}))}catch(e){}};
 function adjustSize(k,d){
   if(k==='ui'){uiS=Math.min(1.6,Math.max(.5,Math.round((uiS+d*.1)*10)/10));resize();log(`UI size ${Math.round(uiS*100)}%`)}
   else{txS=Math.min(2,Math.max(.1,Math.round((txS+d*.1)*10)/10));log(`Text size ${Math.round(txS*100)}%`)}
